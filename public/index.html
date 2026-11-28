@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pendek</title>
+<style>
+/* Colors are tokens; dark values override under prefers-color-scheme */
+:root{--bg:#fff;--text:#1a1a1a;--muted:#6b7280;--line:#e5e7eb;--accent:#2563eb;--on-accent:#fff;--error:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#121212;--text:#f0f0f0;--muted:#9ca3af;--line:#2a2a2a;--accent:#60a5fa;--on-accent:#0b1220;--error:#f87171}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:520px;margin:0 auto;padding:12vh 20px 48px}
+h1{font-size:1.5rem;font-weight:600;margin:0 0 24px}
+input,button{font:inherit;color:inherit}
+input{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:8px;background:transparent}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:8px;margin-top:8px}
+.alias{display:flex;align-items:center;gap:8px;margin-top:8px;color:var(--muted);font-size:.9rem}
+.alias input{flex:1;min-width:0}
+button{cursor:pointer;border:1px solid var(--line);background:transparent;border-radius:8px;padding:11px 16px}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
+button:disabled{opacity:.6;cursor:wait}
+#msg{color:var(--error);margin:12px 0 0;min-height:1.5em;font-size:.9rem}
+#result{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:8px}
+#result[hidden]{display:none}
+#short{color:var(--accent);font-weight:600;word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+  <h1>Pendekkan link</h1>
+
+  <form id="form" novalidate>
+    <input id="url" type="url" inputmode="url" placeholder="https://contoh.com/link/panjang" aria-label="Link panjang" required autofocus>
+    <div class="alias">
+      <span id="host"></span>
+      <input id="custom" placeholder="alias (opsional)" maxlength="32" autocomplete="off" aria-label="Alias opsional">
+    </div>
+    <div class="row"><button class="primary" id="go">Pendekkan</button></div>
+    <p id="msg" role="alert"></p>
+  </form>
+
+  <div id="result" hidden>
+    <a id="short" target="_blank" rel="noopener"></a>
+    <button id="copy">Salin</button>
+  </div>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+$("#host").textContent = location.host + "/";
+
+// Unknown short codes are served this page with a 404 status
+if (location.pathname !== "/")
+  $("#msg").textContent = "Link /" + decodeURIComponent(location.pathname.slice(1)) + " tidak ditemukan.";
+
+$("#form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("#msg").textContent = "";
+  $("#result").hidden = true;
+  $("#go").disabled = true;
+  try {
+    const r = await fetch("/api/links", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: $("#url").value, custom: $("#custom").value }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    const a = $("#short");
+    a.href = a.textContent = d.short;
+    $("#copy").textContent = "Salin";
+    $("#result").hidden = false;
+  } catch (err) {
+    $("#msg").textContent = err.message || "Gagal terhubung ke server.";
+  } finally {
+    $("#go").disabled = false;
+  }
+});
+
+$("#copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("#short").href);
+    $("#copy").textContent = "Tersalin";
+  } catch {
+    $("#copy").textContent = "Gagal";
+  }
+});
+</script>
+</body>
+</html>

@@ -1,248 +1,131 @@
-const express = require("express"),
-    logger = require("morgan"),
-    cors = require("cors"),
-    cookieParser = require("cookie-parser"),
-    bodyParser = require("body-parser"),
-    database = require("./db/mongo"),
-    db = database.get("short-url"),
-    fs = require("fs"),
-    path = require("path"),
-    fetch = require("node-fetch"),
-    mime = require("mime"),
-    pug = require("pug"),
-    domain = "https://example.com",
-    pw = "admin123"
+require("dotenv").config();
+const crypto = require("crypto");
+const path = require("path");
+const express = require("express");
+const mongoose = require("mongoose");
 
-const app = express();
-const port = process.env.PORT || 3000;
-
-const isUrl = (url) => {
-    return url.match(
-        new RegExp(
-            /https?:\/\/(www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_+.~#?&/=]*)/,
-            "gi"
-        )
-    );
-};
-
-function makeid(length) {
-    let result = "";
-    const characters =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    const charactersLength = characters.length;
-    for (let i = 0; i < length; i++) {
-        result += characters.charAt(Math.floor(Math.random() * charactersLength));
-    }
-    return result;
+const { MONGO_URI, ADMIN_PASSWORD, ADMIN_PATH, BASE_URL, PORT = 3000 } = process.env;
+if (!MONGO_URI || !ADMIN_PASSWORD || !/^[A-Za-z0-9_-]{8,64}$/.test(ADMIN_PATH || "")) {
+  console.error("Set MONGO_URI, ADMIN_PASSWORD and ADMIN_PATH (8-64 chars: letters, digits, - or _) in .env");
+  process.exit(1);
 }
 
-app.set("json spaces", 2);
-app.use(cors());
-app.use(logger("dev"));
-app.use(express.json());
-app.use(
-    bodyParser.urlencoded({
-        extended: true,
-    })
+// The short code is the _id itself, so MongoDB guarantees uniqueness.
+const Link = mongoose.model(
+  "Link",
+  new mongoose.Schema(
+    {
+      _id: String,
+      url: { type: String, required: true },
+      clicks: { type: Number, default: 0 },
+    },
+    { timestamps: { createdAt: true, updatedAt: false }, versionKey: false }
+  )
 );
-app.use(bodyParser.json());
-app.use(cookieParser());
-app.use(express.static("public"));
-app.set("view engine", "pug");
-app.use(function(err, req, res, next) {
-    console.error(err.stack);
-    res.status(500).send("Something broke!");
-});
 
-app.get("/", async (req, res) => {
-    let jumlahdb = await db.count();
-    res.render(__dirname + "/public/index.pug", {
-        jumlahdb
-    });
-});
+const ID_RE = /^[A-Za-z0-9_-]{3,32}$/;
+// The secret admin path can never be taken as an alias.
+const RESERVED = new Set(["api", "index", "favicon", "robots", ADMIN_PATH.toLowerCase()]);
+const ALPHABET = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const randomId = (n = 7) =>
+  Array.from(crypto.randomBytes(n), (b) => ALPHABET[b % ALPHABET.length]).join("");
 
-app.get("/data", async (req, res) => {
-    const teksnya = req.query.data;
-    const datanya = req.query.get;
-    const password = req.query.apikey;
-    if (!password) return res.json({
-        status: true,
-        value: await db.count()
-    });
-    if (password !== pw)
-        return res.json({
-            status: false,
-            message: "ngapain cuy"
-        });
+const parseUrl = (v) => {
+  try {
+    const u = new URL(String(v || "").trim());
+    return ["http:", "https:"].includes(u.protocol) ? u : null;
+  } catch {
+    return null;
+  }
+};
+
+const safeEqual = (a, b) => {
+  const A = Buffer.from(a), B = Buffer.from(b);
+  return A.length === B.length && crypto.timingSafeEqual(A, B);
+};
+
+// Simple in-memory limiter: `max` requests per minute per IP.
+const limiter = (max) => {
+  const hits = new Map();
+  setInterval(() => hits.forEach((h, ip) => h.reset < Date.now() && hits.delete(ip)), 60_000).unref();
+  return (req, res, next) => {
+    const now = Date.now();
+    const h = hits.get(req.ip);
+    if (!h || h.reset < now) hits.set(req.ip, { count: 1, reset: now + 60_000 });
+    else if (++h.count > max) return res.status(429).json({ error: "Terlalu banyak permintaan. Coba lagi sebentar." });
+    next();
+  };
+};
+const createLimit = limiter(20);
+const adminLimit = limiter(10);
+
+// A wrong password answers 404, so the admin API looks like it does not exist.
+const requireAdmin = (req, res, next) =>
+  safeEqual(req.get("x-admin-key") || "", ADMIN_PASSWORD)
+    ? next()
+    : res.status(404).json({ error: "Password salah." });
+
+const app = express();
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+app.use(express.json({ limit: "10kb" }));
+app.use(express.static(path.join(__dirname, "public")));
+
+const origin = (req) => (BASE_URL || `${req.protocol}://${req.get("host")}`).replace(/\/$/, "");
+
+// Public: create a short link
+app.post("/api/links", createLimit, async (req, res) => {
+  const target = parseUrl(req.body.url);
+  if (!target) return res.status(400).json({ error: "Link tidak valid. Harus diawali http:// atau https://" });
+  if (target.host === new URL(origin(req)).host)
+    return res.status(400).json({ error: "Tidak bisa memendekkan link dari situs ini sendiri." });
+
+  const custom = String(req.body.custom || "").trim();
+  if (custom && (!ID_RE.test(custom) || RESERVED.has(custom.toLowerCase())))
+    return res.status(400).json({ error: "Alias 3–32 karakter: huruf, angka, - atau _. Beberapa kata dicadangkan." });
+
+  for (let i = 0; i < (custom ? 1 : 5); i++) {
+    const id = custom || randomId();
     try {
-        hasil = datanya ? await db.find({
-            [teksnya]: datanya
-        }) : await db.find();
-        datanya
-            ?
-            res.json({
-                result: hasil
-            }) :
-            res.json({
-                db: hasil,
-                count: await db.count()
-            });
+      await Link.create({ _id: id, url: target.href });
+      return res.status(201).json({ id, url: target.href, short: `${origin(req)}/${id}` });
     } catch (e) {
-        res.json({
-            status: false,
-            message: "error",
-            error: String(e),
-        });
+      if (e.code !== 11000) throw e;
+      if (custom) return res.status(409).json({ error: "Alias itu sudah dipakai." });
     }
+  }
+  res.status(500).json({ error: "Gagal membuat kode unik. Coba lagi." });
 });
 
-app.use("/delete/:id", async (req, res) => {
-    db.findOne({
-        delete: req.params.id,
-    }).then((result) => {
-        if (result == null)
-            return res.status(404).json({
-                status: false,
-                message: "ID not found",
-            });
-        if (req.method == "POST") {
-            db.findOneAndDelete({
-                delete: req.params.id,
-            }).then((result) => {
-                if (result == null)
-                    return res.status(404).json({
-                        status: false,
-                        message: "ID not found",
-                    });
-                else
-                    res.status(200).json({
-                        status: true,
-                        message: "Success delete short url",
-                    });
-            });
-        } else res.sendFile(__dirname + "/public/delete.html");
-    });
+// Admin: the page lives outside /public, so it is only served on the secret path.
+const adminBase = `/${ADMIN_PATH}`;
+app.get(adminBase, (_req, res) => {
+  res.set("X-Robots-Tag", "noindex, nofollow");
+  res.sendFile(path.join(__dirname, "private", "admin.html"));
+});
+app.get(`${adminBase}/links`, adminLimit, requireAdmin, async (_req, res) => {
+  res.json(await Link.find().sort({ createdAt: -1 }).limit(200).lean());
+});
+app.delete(`${adminBase}/links/:id`, adminLimit, requireAdmin, async (req, res) => {
+  const r = await Link.deleteOne({ _id: req.params.id });
+  r.deletedCount ? res.json({ ok: true }) : res.status(404).json({ error: "Link tidak ditemukan." });
 });
 
+// Use 302 (not 301) so browsers do not cache it and every click is counted.
 app.get("/:id", async (req, res, next) => {
-    db.findOne({
-        id: req.params.id,
-    }).then((result) => {
-        if (result == null) return next();
-        else res.redirect(result.url);
-    });
+  if (!ID_RE.test(req.params.id)) return next();
+  const link = await Link.findByIdAndUpdate(req.params.id, { $inc: { clicks: 1 } }).lean();
+  link ? res.redirect(302, link.url) : next();
 });
 
-app.get("/create", async (req, res) => {
-    const ur = req.originalUrl,
-        custom = req.query.custom,
-        url = ur.replace("/create?url=", "").split("&costum")[0];
-    console.log(req.originalUrl);
-    if (!url)
-        return res.status(400).json({
-            status: false,
-            message: "Masukkan parameter url",
-        });
-
-    if (!isUrl(url))
-        return res.status(400).json({
-            status: false,
-            message: "Harap masukkan url parameter yang valid",
-        });
-    const id = custom ? custom : makeid(6);
-    const delete_id = makeid(18);
-    const check = await db.findOne({
-        id,
-    });
-    if (check)
-        return res.status(400).json({
-            status: false,
-            message: "Id tersebut sudah ada, silahkan coba lagi atau ganti dengan yang lain",
-        });
-    let urls = new URL(url);
-
-    db.insert({
-            id,
-            url: urls.href,
-            delete: delete_id,
-        })
-        .then(() =>
-            res.status(200).json({
-                status: true,
-                result: {
-                    url: domain + "/" + id,
-                    delete: domain + "/delete/" + delete_id,
-                },
-            })
-        )
-        .catch((err) => {
-            console.log(err);
-            res.status(500).json({
-                status: false,
-                message: "Internal server error",
-            });
-        });
+app.use((_req, res) => res.status(404).sendFile(path.join(__dirname, "public", "index.html")));
+app.use((err, _req, res, _next) => {
+  console.error(err);
+  res.status(500).json({ error: "Terjadi kesalahan di server." });
 });
 
-app.post("/create2", async (req, res) => {
-    const re = req.body.url,
-        tum = req.body.costum,
-        rel = re;
-    console.log(rel + "\n" + tum);
-    if (!rel)
-        return res.status(400).json({
-            status: false,
-            message: "Masukkan parameter url",
-        });
+mongoose.connect(MONGO_URI).then(() => {
+  if (require.main === module) app.listen(PORT, () => console.log(`Running on http://localhost:${PORT}`));
+}).catch((e) => { console.error(e); process.exit(1); });
 
-    if (!isUrl(rel))
-        return res.status(400).json({
-            status: false,
-            message: "Harap masukkan url parameter yang valid",
-        });
-    const red = tum ? tum : makeid(6);
-    const del = makeid(18);
-    const cr = await db.findOne({
-        id: red,
-    });
-    if (cr)
-        return res.status(400).json({
-            status: false,
-            message: "Id tersebut sudah ada, silahkan coba lagi atau ganti dengan yang lain",
-        });
-    let asw = new URL(rel);
-    db.insert({
-            id: red,
-            url: asw.href,
-            delete: del,
-        })
-        .then(() =>
-            res.status(200).json({
-                status: true,
-                result: {
-                    id: red,
-                    delete: del,
-                },
-            })
-        )
-        .catch((err) => {
-            console.log(err);
-            res.status(500).json({
-                status: false,
-                message: "Internal server error",
-            });
-        });
-});
-
-// Handling 404
-app.use(async function(req, res, next) {
-    var visit = await fetchJson(`https://api.countapi.xyz/hit/${domain}`);
-    res.status(404).render(__dirname + "/public/404.ejs", {
-        visit: visit.value
-    });
-});
-
-app.listen(port, () => {
-	if (domain == "https://example.com") return SyntaxError("replace the domain variable with your domain, located in the path ./app.js")
-    console.log(`Connected!\nApp listening at http://localhost:${port}`);
-});
+module.exports = app;

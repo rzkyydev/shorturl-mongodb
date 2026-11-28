@@ -1,43 +1,13 @@
 {
   "name": "shorturl-mongodb",
-  "version": "1.0.0",
-  "description": "short url with mongodb",
+  "version": "2.0.0",
+  "private": true,
   "main": "app.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node app"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/rzkyydev/shorurl-mongodb.git"
-  },
-  "keywords": [
-    "url-shortener",
-    "short-url"
-  ],
-  "author": "aqulzz",
-  "license": "ISC",
-  "bugs": {
-    "url": "https://github.com/rzkyydev/shorturl-mongodb/issues"
-  },
-  "homepage": "https://github.com/rzkyydev/shorturl-mongodb#readme",
+  "scripts": { "start": "node app.js" },
+  "engines": { "node": ">=18" },
   "dependencies": {
-    "body-parser": "^1.19.0",
-    "cookie-parser": "^1.4.5",
-    "cors": "^2.8.5",
-    "express": "^4.17.1",
-    "ejs" : "latest",
-    "mongoose": "^5.11.15",
-    "fs": "latest",
-    "monk": "^7.3.4",
-    "http": "latest",
-    "path": "latest",
-    "javascript-obfuscator": "latest",
-    "mime": "^3.0.0",
-    "node-fetch": "^2.6.7",
-    "axios": "latest",
-    "pug": "latest",
-    "cheerio": "latest",
-    "morgan": "^1.10.0"
+    "dotenv": "^16.4.5",
+    "express": "^5.1.0",
+    "mongoose": "^8.9.0"
   }
 }
